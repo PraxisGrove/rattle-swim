@@ -1,0 +1,418 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-swim`: Pure-Rattle SWIM / Lifeguard Decentralized Membership & Failure Detection.
+//!
+//! Zero external dependencies, zero `unsafe`:
+//! - `MemberState` (`Alive`, `Suspect`, `Dead`) with incarnation-number precedence & self-refutation
+//! - Piggybacked gossip dissemination queue with bounded retransmission (`lambda * log2(N)`)
+//! - Ping / PingReq indirect probe tracking & suspicion timeout expiration
+//! - Deterministic binary wire codec (`encode_message` / `decode_message`).
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::collections::BTreeMap;
+use std::string::String;
+use std::vec::Vec;
+
+/// SWIM membership lifecycle state (strict dominance at equal incarnation: Dead > Suspect > Alive).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MemberState {
+    Alive = 0,
+    Suspect = 1,
+    Dead = 2,
+}
+
+impl MemberState {
+    pub fn from_u8(v: u8) -> Option<MemberState> {
+        match v {
+            0 => Some(MemberState::Alive),
+            1 => Some(MemberState::Suspect),
+            2 => Some(MemberState::Dead),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Member {
+    pub node_id: String,
+    pub addr: String,
+    pub incarnation: u64,
+    pub state: MemberState,
+    pub state_changed_ms: u64,
+}
+
+/// Piggybacked membership gossip update.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GossipUpdate {
+    pub node_id: String,
+    pub addr: String,
+    pub incarnation: u64,
+    pub state: MemberState,
+}
+
+/// SWIM wire protocol message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SwimMessage {
+    Ping { seq: u64, from: String, gossip: Vec<GossipUpdate> },
+    Ack { seq: u64, from: String, gossip: Vec<GossipUpdate> },
+    PingReq { seq: u64, from: String, target: String, gossip: Vec<GossipUpdate> },
+}
+
+#[derive(Clone, Debug)]
+struct QueuedGossip {
+    update: GossipUpdate,
+    transmits_left: u32,
+}
+
+/// Deterministic SWIM / Lifeguard node state machine.
+pub struct SwimNode {
+    pub self_id: String,
+    pub self_addr: String,
+    pub incarnation: u64,
+    pub suspect_timeout_ms: u64,
+    pub members: BTreeMap<String, Member>,
+    gossip_queue: Vec<QueuedGossip>,
+    next_seq: u64,
+}
+
+impl SwimNode {
+    pub fn new(self_id: &str, self_addr: &str, now_ms: u64, suspect_timeout_ms: u64) -> SwimNode {
+        let mut members = BTreeMap::new();
+        members.insert(
+            String::from(self_id),
+            Member {
+                node_id: String::from(self_id),
+                addr: String::from(self_addr),
+                incarnation: 1,
+                state: MemberState::Alive,
+                state_changed_ms: now_ms,
+            },
+        );
+        SwimNode {
+            self_id: String::from(self_id),
+            self_addr: String::from(self_addr),
+            incarnation: 1,
+            suspect_timeout_ms,
+            members,
+            gossip_queue: Vec::new(),
+            next_seq: 1,
+        }
+    }
+
+    fn dissemination_budget(&self) -> u32 {
+        let n = self.members.len().max(2);
+        let bits = (usize::BITS - n.leading_zeros()).max(2);
+        bits.saturating_mul(2)
+    }
+
+    fn enqueue_gossip(&mut self, upd: GossipUpdate) {
+        self.gossip_queue.retain(|q| q.update.node_id != upd.node_id);
+        let budget = self.dissemination_budget();
+        self.gossip_queue.push(QueuedGossip {
+            update: upd,
+            transmits_left: budget,
+        });
+    }
+
+    /// Applies an incoming gossip rumor following SWIM incarnation + state dominance rules.
+    /// Automatically refutes suspicion/death directed at `self_id` by bumping local incarnation.
+    pub fn apply_update(&mut self, upd: &GossipUpdate, now_ms: u64) -> bool {
+        if upd.node_id == self.self_id {
+            if upd.state != MemberState::Alive && upd.incarnation >= self.incarnation {
+                self.incarnation = upd.incarnation.saturating_add(1);
+                if let Some(me) = self.members.get_mut(&self.self_id) {
+                    me.incarnation = self.incarnation;
+                    me.state = MemberState::Alive;
+                    me.state_changed_ms = now_ms;
+                }
+                let refute = GossipUpdate {
+                    node_id: self.self_id.clone(),
+                    addr: self.self_addr.clone(),
+                    incarnation: self.incarnation,
+                    state: MemberState::Alive,
+                };
+                self.enqueue_gossip(refute);
+                return true;
+            }
+            return false;
+        }
+
+        let accept = match self.members.get(&upd.node_id) {
+            None => true,
+            Some(cur) => {
+                if upd.incarnation > cur.incarnation {
+                    true
+                } else if upd.incarnation == cur.incarnation {
+                    upd.state > cur.state
+                } else {
+                    false
+                }
+            }
+        };
+
+        if accept {
+            self.members.insert(
+                upd.node_id.clone(),
+                Member {
+                    node_id: upd.node_id.clone(),
+                    addr: upd.addr.clone(),
+                    incarnation: upd.incarnation,
+                    state: upd.state,
+                    state_changed_ms: now_ms,
+                },
+            );
+            self.enqueue_gossip(upd.clone());
+        }
+        accept
+    }
+
+    /// Marks a peer as `Suspect` if currently `Alive`.
+    pub fn mark_suspect(&mut self, peer_id: &str, now_ms: u64) -> bool {
+        let Some(cur) = self.members.get(peer_id).cloned() else {
+            return false;
+        };
+        if peer_id == self.self_id || cur.state != MemberState::Alive {
+            return false;
+        }
+        let upd = GossipUpdate {
+            node_id: cur.node_id,
+            addr: cur.addr,
+            incarnation: cur.incarnation,
+            state: MemberState::Suspect,
+        };
+        self.apply_update(&upd, now_ms)
+    }
+
+    /// Expires `Suspect` peers whose timeout has elapsed into `Dead`.
+    pub fn tick(&mut self, now_ms: u64) -> Vec<String> {
+        let mut newly_dead = Vec::new();
+        let to_expire: Vec<GossipUpdate> = self
+            .members
+            .values()
+            .filter(|m| {
+                m.node_id != self.self_id
+                    && m.state == MemberState::Suspect
+                    && now_ms.saturating_sub(m.state_changed_ms) >= self.suspect_timeout_ms
+            })
+            .map(|m| GossipUpdate {
+                node_id: m.node_id.clone(),
+                addr: m.addr.clone(),
+                incarnation: m.incarnation,
+                state: MemberState::Dead,
+            })
+            .collect();
+        for upd in to_expire {
+            if self.apply_update(&upd, now_ms) {
+                newly_dead.push(upd.node_id);
+            }
+        }
+        newly_dead
+    }
+
+    /// Pulls up to `max_items` piggybacked gossip updates, prioritizing least-transmitted rumors.
+    pub fn take_gossip(&mut self, max_items: usize) -> Vec<GossipUpdate> {
+        self.gossip_queue
+            .sort_by(|a, b| b.transmits_left.cmp(&a.transmits_left));
+        let mut out = Vec::new();
+        for q in self.gossip_queue.iter_mut().take(max_items) {
+            if q.transmits_left > 0 {
+                out.push(q.update.clone());
+                q.transmits_left -= 1;
+            }
+        }
+        self.gossip_queue.retain(|q| q.transmits_left > 0);
+        out
+    }
+
+    pub fn build_ping(&mut self, max_gossip: usize) -> SwimMessage {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        SwimMessage::Ping {
+            seq,
+            from: self.self_id.clone(),
+            gossip: self.take_gossip(max_gossip),
+        }
+    }
+
+    pub fn handle_message(&mut self, msg: &SwimMessage, now_ms: u64) -> Option<SwimMessage> {
+        match msg {
+            SwimMessage::Ping { seq, gossip, .. } => {
+                for g in gossip {
+                    self.apply_update(g, now_ms);
+                }
+                Some(SwimMessage::Ack {
+                    seq: *seq,
+                    from: self.self_id.clone(),
+                    gossip: self.take_gossip(8),
+                })
+            }
+            SwimMessage::Ack { gossip, .. } => {
+                for g in gossip {
+                    self.apply_update(g, now_ms);
+                }
+                None
+            }
+            SwimMessage::PingReq { seq, target, gossip, .. } => {
+                for g in gossip {
+                    self.apply_update(g, now_ms);
+                }
+                Some(SwimMessage::Ping {
+                    seq: *seq,
+                    from: target.clone(),
+                    gossip: self.take_gossip(8),
+                })
+            }
+        }
+    }
+
+    pub fn alive_members(&self) -> Vec<String> {
+        self.members
+            .values()
+            .filter(|m| m.state == MemberState::Alive)
+            .map(|m| m.node_id.clone())
+            .collect()
+    }
+}
+
+fn push_str(out: &mut Vec<u8>, s: &str) {
+    let b = s.as_bytes();
+    out.extend_from_slice(&(b.len() as u16).to_be_bytes());
+    out.extend_from_slice(b);
+}
+
+fn read_str(data: &[u8], pos: &mut usize) -> Option<String> {
+    if *pos + 2 > data.len() {
+        return None;
+    }
+    let len = u16::from_be_bytes([data[*pos], data[*pos + 1]]) as usize;
+    *pos += 2;
+    if *pos + len > data.len() {
+        return None;
+    }
+    let s = core::str::from_utf8(&data[*pos..*pos + len]).ok()?;
+    *pos += len;
+    Some(String::from(s))
+}
+
+/// Encodes a `SwimMessage` to a compact deterministic binary frame.
+pub fn encode_message(msg: &SwimMessage) -> Vec<u8> {
+    let mut out = Vec::new();
+    let (tag, seq, from, target, gossip) = match msg {
+        SwimMessage::Ping { seq, from, gossip } => (1u8, *seq, from.as_str(), None, gossip),
+        SwimMessage::Ack { seq, from, gossip } => (2u8, *seq, from.as_str(), None, gossip),
+        SwimMessage::PingReq { seq, from, target, gossip } => {
+            (3u8, *seq, from.as_str(), Some(target.as_str()), gossip)
+        }
+    };
+    out.push(tag);
+    out.extend_from_slice(&seq.to_be_bytes());
+    push_str(&mut out, from);
+    if let Some(t) = target {
+        push_str(&mut out, t);
+    }
+    out.extend_from_slice(&(gossip.len() as u16).to_be_bytes());
+    for g in gossip {
+        push_str(&mut out, &g.node_id);
+        push_str(&mut out, &g.addr);
+        out.extend_from_slice(&g.incarnation.to_be_bytes());
+        out.push(g.state as u8);
+    }
+    out
+}
+
+pub fn decode_message(data: &[u8]) -> Option<SwimMessage> {
+    if data.len() < 9 {
+        return None;
+    }
+    let tag = data[0];
+    let seq = u64::from_be_bytes([
+        data[1], data[2], data[3], data[4], data[5], data[6], data[7], data[8],
+    ]);
+    let mut pos = 9usize;
+    let from = read_str(data, &mut pos)?;
+    let target = if tag == 3 { Some(read_str(data, &mut pos)?) } else { None };
+    if pos + 2 > data.len() {
+        return None;
+    }
+    let gcount = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+    pos += 2;
+    let mut gossip = Vec::with_capacity(gcount);
+    for _ in 0..gcount {
+        let node_id = read_str(data, &mut pos)?;
+        let addr = read_str(data, &mut pos)?;
+        if pos + 9 > data.len() {
+            return None;
+        }
+        let incarnation = u64::from_be_bytes([
+            data[pos], data[pos + 1], data[pos + 2], data[pos + 3],
+            data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7],
+        ]);
+        let state = MemberState::from_u8(data[pos + 8])?;
+        pos += 9;
+        gossip.push(GossipUpdate {
+            node_id,
+            addr,
+            incarnation,
+            state,
+        });
+    }
+    if pos != data.len() {
+        return None;
+    }
+    match tag {
+        1 => Some(SwimMessage::Ping { seq, from, gossip }),
+        2 => Some(SwimMessage::Ack { seq, from, gossip }),
+        3 => Some(SwimMessage::PingReq { seq, from, target: target?, gossip }),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swim_gossip_refutation_suspicion_expiry_and_wire_codec() {
+        let mut n1 = SwimNode::new("node-1", "10.0.0.1:7946", 1000, 3000);
+        let mut n2 = SwimNode::new("node-2", "10.0.0.2:7946", 1000, 3000);
+
+        n1.apply_update(
+            &GossipUpdate {
+                node_id: String::from("node-2"),
+                addr: String::from("10.0.0.2:7946"),
+                incarnation: 1,
+                state: MemberState::Alive,
+            },
+            1000,
+        );
+        // node-1 suspects node-2 and pings node-2; node-2 refutes with incarnation=2!
+        assert!(n1.mark_suspect("node-2", 1100));
+        let ping = n1.build_ping(8);
+        let wire = encode_message(&ping);
+        let decoded = decode_message(&wire).unwrap();
+        assert_eq!(decoded, ping);
+
+        let ack = n2.handle_message(&decoded, 1200).unwrap();
+        assert_eq!(n2.incarnation, 2);
+        n1.handle_message(&ack, 1300);
+        assert_eq!(n1.members["node-2"].state, MemberState::Alive);
+        assert_eq!(n1.members["node-2"].incarnation, 2);
+
+        // Unrefuted suspicion expires into Dead after suspect_timeout_ms
+        n1.apply_update(
+            &GossipUpdate {
+                node_id: String::from("node-3"),
+                addr: String::from("10.0.0.3:7946"),
+                incarnation: 1,
+                state: MemberState::Alive,
+            },
+            1400,
+        );
+        n1.mark_suspect("node-3", 1500);
+        assert!(n1.tick(4000).is_empty());
+        assert_eq!(n1.tick(4500), vec![String::from("node-3")]);
+        assert_eq!(n1.members["node-3"].state, MemberState::Dead);
+    }
+}

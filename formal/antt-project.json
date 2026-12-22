@@ -1,0 +1,6 @@
+{
+  "name": "rattle_swim_formal",
+  "mounts": {
+    "std": "../.antt-std"
+  }
+}
